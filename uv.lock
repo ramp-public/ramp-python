@@ -136,6 +136,7 @@ name = "ramp-python"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "httpx" },
 ]
 
@@ -146,7 +147,10 @@ test = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "httpx", specifier = ">=0.27,<1" }]
+requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
+    { name = "httpx", specifier = ">=0.27,<1" },
+]
 
 [package.metadata.requires-dev]
 test = [

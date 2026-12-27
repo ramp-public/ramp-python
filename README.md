@@ -53,6 +53,12 @@ async with AsyncRamp(
     )
 ```
 
+Reuse one client across concurrent calls to share token acquisition. Threads
+using the same `Ramp` instance or tasks using the same `AsyncRamp` instance
+on one event loop share an in-flight client-credentials request. A failed
+grant reaches the waiting callers. The next call can try again. Each resource
+request runs independently after authentication.
+
 Callers that already manage token acquisition can use `access_token=...`.
 Select `environment="production"` only when using production credentials.
 

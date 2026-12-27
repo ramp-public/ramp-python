@@ -4,16 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from os import PathLike, fspath
 from pathlib import Path
+from threading import Event, Lock
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 from uuid import UUID
 
+import anyio
 import httpx
 
 from ._types import FileInput, OperationMetadata
@@ -100,6 +103,54 @@ class _AccessToken:
     value: str
     expires_at: float
 
+    def is_fresh(self) -> bool:
+        return self.expires_at - _EXPIRY_SKEW_SECONDS > monotonic()
+
+
+def _parse_token(response: httpx.Response) -> _AccessToken:
+    _raise_for_status(
+        response,
+        authentication=response.status_code in {400, 401},
+    )
+    payload = response.json()
+    access_token = payload.get("access_token")
+    expires_in = payload.get("expires_in")
+    if not isinstance(access_token, str) or not access_token:
+        raise ValueError("token response did not include an access token")
+    if isinstance(expires_in, bool) or not isinstance(expires_in, int):
+        raise ValueError("token response did not include expires_in")
+    return _AccessToken(
+        value=access_token,
+        expires_at=monotonic() + expires_in,
+    )
+
+
+_Event = TypeVar("_Event", Event, anyio.Event)
+
+
+@dataclass(slots=True, repr=False)
+class _Refresh(Generic[_Event]):
+    """One in-flight grant. Only overlapping callers share its outcome."""
+
+    done: _Event
+    token: _AccessToken | None = None
+    error: Exception | None = None
+
+    def result(self) -> _AccessToken | None:
+        if isinstance(self.error, APIStatusError):
+            # Give each caller its own exception and traceback.
+            raise type(self.error)(str(self.error), status_code=self.error.status_code)
+        if self.error is not None:
+            # Re-raising the same exception in every waiter grows a shared
+            # traceback. Custom transports may raise non-copyable exceptions.
+            try:
+                error = copy(self.error)
+            except Exception:
+                error = self.error
+            raise error
+        # Cancellation of the owner leaves no result. A waiter can take over.
+        return self.token
+
 
 class HttpxTransport:
     """Authenticate and execute synchronous generated SDK requests."""
@@ -123,6 +174,9 @@ class HttpxTransport:
             if access_token is not None
             else None
         )
+
+        self._token_lock = Lock()
+        self._refresh: _Refresh[Event] | None = None
 
     def request(
         self,
@@ -165,12 +219,34 @@ class HttpxTransport:
         return response.json()
 
     def _get_access_token(self) -> str:
-        if (
-            self._access_token is not None
-            and self._access_token.expires_at - _EXPIRY_SKEW_SECONDS > monotonic()
-        ):
-            return self._access_token.value
+        while True:
+            with self._token_lock:
+                if self._access_token is not None and self._access_token.is_fresh():
+                    return self._access_token.value
+                refresh = self._refresh
+                if refresh is None:
+                    refresh = self._refresh = _Refresh(Event())
+                    break
 
+            refresh.done.wait()
+            token = refresh.result()
+            if token is not None:
+                return token.value
+
+        # Neither network I/O nor waiting holds the cache lock.
+        try:
+            refresh.token = self._fetch_token()
+            return refresh.token.value
+        except Exception as exc:
+            refresh.error = exc
+            raise
+        finally:
+            with self._token_lock:
+                self._access_token = refresh.token
+                self._refresh = None
+                refresh.done.set()
+
+    def _fetch_token(self) -> _AccessToken:
         response = self._client.post(
             f"{self._base_url}{_TOKEN_PATH}",
             data={"grant_type": "client_credentials"},
@@ -179,22 +255,7 @@ class HttpxTransport:
                 self._client_secret or "",
             ),
         )
-        _raise_for_status(
-            response,
-            authentication=response.status_code in {400, 401},
-        )
-        payload = response.json()
-        access_token = payload.get("access_token")
-        expires_in = payload.get("expires_in")
-        if not isinstance(access_token, str) or not access_token:
-            raise ValueError("token response did not include an access token")
-        if isinstance(expires_in, bool) or not isinstance(expires_in, int):
-            raise ValueError("token response did not include expires_in")
-        self._access_token = _AccessToken(
-            value=access_token,
-            expires_at=monotonic() + expires_in,
-        )
-        return access_token
+        return _parse_token(response)
 
     def close(self) -> None:
         """Close the HTTP client when this transport created it."""
@@ -224,6 +285,8 @@ class AsyncHttpxTransport:
             if access_token is not None
             else None
         )
+
+        self._refresh: _Refresh[anyio.Event] | None = None
 
     async def request(
         self,
@@ -266,12 +329,31 @@ class AsyncHttpxTransport:
         return response.json()
 
     async def _get_access_token(self) -> str:
-        if (
-            self._access_token is not None
-            and self._access_token.expires_at - _EXPIRY_SKEW_SECONDS > monotonic()
-        ):
-            return self._access_token.value
+        # No await between inspecting and installing the per-client refresh.
+        while True:
+            if self._access_token is not None and self._access_token.is_fresh():
+                return self._access_token.value
+            refresh = self._refresh
+            if refresh is None:
+                refresh = self._refresh = _Refresh(anyio.Event())
+                break
 
+            await refresh.done.wait()
+            token = refresh.result()
+            if token is not None:
+                return token.value
+
+        try:
+            refresh.token = self._access_token = await self._fetch_token()
+            return refresh.token.value
+        except Exception as exc:
+            refresh.error = exc
+            raise
+        finally:
+            self._refresh = None
+            refresh.done.set()
+
+    async def _fetch_token(self) -> _AccessToken:
         response = await self._client.post(
             f"{self._base_url}{_TOKEN_PATH}",
             data={"grant_type": "client_credentials"},
@@ -280,22 +362,7 @@ class AsyncHttpxTransport:
                 self._client_secret or "",
             ),
         )
-        _raise_for_status(
-            response,
-            authentication=response.status_code in {400, 401},
-        )
-        payload = response.json()
-        access_token = payload.get("access_token")
-        expires_in = payload.get("expires_in")
-        if not isinstance(access_token, str) or not access_token:
-            raise ValueError("token response did not include an access token")
-        if isinstance(expires_in, bool) or not isinstance(expires_in, int):
-            raise ValueError("token response did not include expires_in")
-        self._access_token = _AccessToken(
-            value=access_token,
-            expires_at=monotonic() + expires_in,
-        )
-        return access_token
+        return _parse_token(response)
 
     async def aclose(self) -> None:
         """Close the HTTP client when this transport created it."""
