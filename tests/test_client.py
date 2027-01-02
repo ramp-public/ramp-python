@@ -421,3 +421,30 @@ def test_runtime_uploads_a_file_path_as_multipart(tmp_path: Path) -> None:
         rationale="Attach the vendor quote",
         spend_request_uuid=UUID("9e1c8ff9-8a33-4e2a-970e-b984068f2f75"),
     ) == {"file_id": "file-id"}
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("body", [b"", b'{"message":"moved"}', b"<html>Moved</html>"])
+def test_unfollowed_redirect_is_not_a_success(status: int, body: bytes) -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(status, headers={"Location": "/new"}, content=body)
+
+    kwargs = dict(document_id="example", data_source_summary="test", user_prompt="test")
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        client = Ramp(access_token="dummy", http_client=http)
+        with pytest.raises(APIStatusError) as exc:
+            client.applications.delete_document(**kwargs)
+        assert exc.value.status_code == status
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = AsyncRamp(access_token="dummy", http_client=http)
+            with pytest.raises(APIStatusError) as exc:
+                await client.applications.delete_document(**kwargs)
+            assert exc.value.status_code == status
+
+    asyncio.run(run())
+    assert calls == ["DELETE", "DELETE"]

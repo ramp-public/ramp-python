@@ -86,7 +86,7 @@ def _error_message(response: httpx.Response) -> str:
 
 
 def _raise_for_status(response: httpx.Response, *, authentication: bool) -> None:
-    if not response.is_error:
+    if response.is_success:
         return
     error_type = AuthenticationError if authentication else APIStatusError
     raise error_type(
